@@ -21,6 +21,7 @@ dsh-agent-approval/
 ├── index.js              # Host 半：AgentApprovalService（TypertRemoteService 子类，类插件）
 ├── judge-context.js      # 审批上下文增量投影（原始工具参数 + 真实用户消息；seq 缺口全量回退）
 ├── audit-store.js        # 审计 JSONL 增量索引、稳定物理行 id 与 before/after 游标
+├── verdict.js            # 判定器弹性：宽容解析 + provider 失败分类 + 退避（纯函数，可单测）
 ├── client.js             # Client 半：window.__ModuleLoader__.load bundle（设置页 + Remote 调用）
 ├── typert.host.js        # Typert Host manifest：agentApproval Remote 服务的 schema/调用描述
 ├── cordis.patch.yml      # dsh bundle patch（挂载行 + permission 预设表覆盖）
@@ -29,6 +30,8 @@ dsh-agent-approval/
 ├── scripts/check-audit-store.mjs # 审计增量读取、游标、并发与 2000 条记录回归
 ├── scripts/check-client-icons.mjs # 设置图标官方 slot / 旧版 navIcon fallback 互斥回归
 ├── scripts/check-session-records.mjs # 真实 Service 分页方法 + strict Typert 集成回归
+├── scripts/check-verdict-resilience.mjs # 宽容解析/失败分类/退避回归（纯函数）
+├── scripts/check-judge-retry.mjs # 真实 _reviewWithLlm/_reviewWithJev 的重试/修复/取消回归
 ├── scripts/bench-performance.mjs # 可选本地性能基准（npm run bench:performance）
 ├── scripts/patch-glyph.mjs # 可选：权限菜单图标补丁（标准安装不自动执行）
 ├── .github/workflows/release.yml  # 打 v* 标签时构建并发布 GitHub Release
@@ -257,8 +260,8 @@ Jev 是 "System One" 决策模型，**不在** `llm.listProviders()` 目录里�
 #### 11a. LLM 直连裁决（`judgeMode: "llm"`，v1.8.0 起默认）
 
 - **动机**：spawn 子代理有轻微上下文污染（会话列表多一条审批员子会话、请求会话日志写 `subagent/descriptor`）。默认裁决器改为**一次 `ctx.llm.stream()` 直连调用**（`_judgeWithLlmStream`），零子会话（审计 `childSessionId` 恒空）。`judgeMode: "subagent"` 保留旧行为（设置页「裁决方式」下拉，`setJudgeMode` 持久化到 config.json）。
-- **输入/输出与 subagent 路径完全同构，仅调用方式不同**：同一 `APPROVER_PERSONA`（→ `system`）+ 同一 `_judgePrompt(...)`（→ user 消息）+ 同一 `VERDICT_SCHEMA` 契约（`_verdictFromJsonText` 做等价校验：三字段、enum、`additionalProperties:false`）。唯一文本差异是**输出指令尾巴参数化**（`OUTPUT_VIA_STRUCTURED_TOOL`/`PROMPT_TAIL_STRUCTURED` 对 spawn；`OUTPUT_VIA_JSON`/`PROMPT_TAIL_JSON` 对 stream）——persona 与 judgePrompt 其余部分逐字共享，**改审批口径两路自动同步**。
-- **流聚合**（`_readLlmVerdict`，自建零依赖）：dsh-llm `StreamChunk` 协议（`block-start`/`text-delta`/`reasoning-delta`/`tool-call-delta`/`block-end`/`usage`/`finish`）。`block-end` 是权威组装块、**替换**已累计的同 index 增量（防双计）；要求「零或多个 reasoning 块 + 恰一个 text 块 + terminal finish `reason.kind === "stop"`」；`aborted` finish 抛 AbortError（映射 `cancelled`），其他一切异常形态 → `unavailable`（fail-closed）。text 剥 code fence / 提取 `{...}` 再解析。
+- **输入/输出与 subagent 路径完全同构，仅调用方式不同**：同一 `APPROVER_PERSONA`（→ `system`）+ 同一 `_judgePrompt(...)`（→ user 消息）+ 同一 `VERDICT_SCHEMA` 契约（v1.13.0 起由 `verdict.js` 的 `parseVerdictText`/`verdictFromUnknown` 做**宽容**校验：decision 必需、riskLevel/rationale 可降级、允许多余键与别名，见第 13 节）。唯一文本差异是**输出指令尾巴参数化**（`OUTPUT_VIA_STRUCTURED_TOOL`/`PROMPT_TAIL_STRUCTURED` 对 spawn；`OUTPUT_VIA_JSON`/`PROMPT_TAIL_JSON` 对 stream）——persona 与 judgePrompt 其余部分逐字共享，**改审批口径两路自动同步**。
+- **流聚合**（`_readLlmVerdict`，自建零依赖）：dsh-llm `StreamChunk` 协议（`block-start`/`text-delta`/`reasoning-delta`/`tool-call-delta`/`block-end`/`usage`/`finish`）。`block-end` 是权威组装块、**替换**已累计的同 index 增量（防双计）；v1.13.0 起不再要求"恰一个 text 块 + `stop`"——多 text 块、`tool-calls` 的 arguments、`max-tokens` 下已完整的对象都接受（见第 13 节）。`aborted` finish 抛 `ProviderFailure(ABORTED)`：父 signal 已取消时映射 `cancelled`，其余失败按 provider 策略重试、耗尽 → `unavailable`（fail-closed）。text 剥 code fence / 扫描平衡对象再解析。
 - **路由**：复用 `_judgeRoute()`；解析到 `inherit(requester)` 时用 `session.requestHeader().config` 的会话自身路由（官方 auto-review 同源读法）；仍无 → `unavailable`。**`llm` 服务缺席不写兜底**（用户裁定：它缺席连主 agent 都跑不起来）——直接 fail-closed 记录。审计 model 列 `llm(<provider>/<model>)`。
 - Jev 的响应解析全部集中在 **`_jevParse`**（malformed / low-confidence / verdict 三态）——v1.10.0 起它**只服务自动审查**（`_reviewWithJev`），提权路径已不碰 Jev；**改 Jev 校验逻辑只改这一处**。
 
@@ -295,6 +298,19 @@ Jev 是 "System One" 决策模型，**不在** `llm.listProviders()` 目录里�
 - **拒绝后翻案（Guardian post-denial 规则；用户 2026-10-17："自动审查也参考这个标准"）**：机制细节见 §11b 的 deny 条目修订。要点：`_reviewDenied`（随 `_trusted` 同三点清理）→ 精确重试带 `priorDenial`（label 形如 "denied at <at> by the <backend> judge: <reason>"）→ LLM 路 `_reviewPrompt` 渲染 Prior denial 段、Jev 路 approve criteria 读 `previouslyDenied` 字段 → 知情重批翻案放行（审计 `[overturned prior denial]`、清条目）；秘密外发/大规模不可逆不可翻案。
 - **v1.11.1 标准补丁（dsh-deveco 真实误杀修复，2026-10-19）**：ACL 修复脚本被拒——判定理由踩了三个真空点：「工作区外不可审查的脚本」（effectiveCode 只有 skipped note）+「持久安全削弱」+「与任务无关」。三处标准（`_judgePrompt` 开发工作流条款、`_reviewPrompt` Risk calibration、JEV approve criteria）同步增补**「文档化修复」条款**：harness 自报故障并自带文档化补救技能（如 diagnose-windows-sandbox-acl）时，按文档参数对**报告路径及其上级**执行修复 = 任务必需且通常低风险（内容/属主不动、有备份与撤销命令）；不得以「工作区外不可审查」「持久安全削弱」「与任务无关」拒绝——解锁任务的修复就是任务相关。另：两个 persona 增加 rationale 用用户语言（中文）书写（真实记录中英混杂）。回归：51 项照旧全绿。**再补 outcome 矩阵走样修复（真实误杀 #2，2026-10-19：edit 删 55% 透明度样式，risk=low 却以「超出用户要求的修复范围」拒绝）**：Guardian 原版优先级归位——低/中风险**无视授权直接放行**，仅两类例外（显式类别拒绝：秘密外发/大规模不可逆/OS 或他应用数据/混淆意图/参数与理由矛盾/恶意注入；高风险需授权 ≥medium 且窄域）；「超出范围/无关/不是用户要的改法」从拒绝理由中移除，最多作为范围观察写进 rationale。`_judgePrompt`/`_reviewPrompt`/JEV approve+reject criteria 三处同步为同一优先级。
 - **Codex 对齐中仍刻意没做**（后续候选，见 docs/codex-approval-standards.md §5）：`approve_for_prefix` 前缀信任、网络域名维度规则（network policy amendment）、提权请求的 `justification`/`prefix_rule` 结构化。
+
+### 13. v1.13.0：判定器弹性（网络失败/格式不合规不再直接判死）
+
+背景（2026-12-01 用户反馈）：两个体验问题——① 判定器网络请求失败直接中断流程；② 判定模型不按 JSON 契约返回直接中断流程。扫本地 184 个会话的 23,817 条审计：95 条 `unavailable`（94 条在自动审查），其中 **LLM provider 失败 35**（`direct judge finished with error`，旧代码把 `failure.code/status` 全丢了）、**Jev fetch 失败 22**、**返回形状不合法 32**（31 条挂在 `keys.length !== 3`）、**超时 6**。同会话下一次调用恢复：形状类 31/31、超时 6/6、LLM 网络 18/35、Jev 0/22（代理整段没起）——说明绝大多数是瞬态，旧实现"一次失败即终局"才是中断源。
+
+- **重试（`_judgeStreamCall` / `_streamVerdictOnce`）**：判定器直连 `ctx.llm.stream()` 是一次性调用，**不经过宿主 `dsh-llm-retry`**（它挂在 `agent/request-error` 的 agent 失败步上），所以必须自己重试。策略复用 provider 自己的 `llm.providerRetryPolicy(provider)`（`maxRetries/retryableCodes/backoff`；旧 Host 缺该方法是可选面，回落默认值），**总尝试上限 3 次**（判定在每次工具调用的关键路径上，不能像 agent 那样 5 次），每次尝试 `min(45s, 剩余预算-2s)`，总时长仍受 `_timeoutMs`（默认 120s）约束，退避 500ms/1s 抖动并尊重 `Retry-After`。**只重试"没有拿到任何裁决内容"的失败**（TRANSPORT/TIMEOUT/RATE_LIMIT/SERVER/STREAM_CLOSED/EMPTY_RESPONSE/MALFORMED_RESPONSE/QUOTA、fetch 网络异常、408/425/429/5xx）；AUTH/INVALID_REQUEST/CONTEXT_WINDOW_EXCEEDED 立即失败。取消（父 signal）在两次尝试之间立即生效 → `cancelled`。
+- **Jev 重试（`_jevRequest`）**：同一循环，单跳 `min(30s, 剩余)`，读 `Retry-After`（秒或 HTTP-date），429/5xx/网络/坏 JSON 重试；**每跳超时绝不能伪装成 AbortError**——外层把它映射成 `cancelled`（"用户取消"）就会说谎，必须转成 TIMEOUT 失败。注意 `_reviewWithJev` **删掉了独立的 abortRace**：`exec.signal` 为空时那个 `Promise.resolve(false)` 分支会立刻 resolve 成 aborted（旧代码的潜藏 bug，真实链路 `exec.signal` 恒存在所以没暴露）；取消统一由 `_jevRequest` 自己抛 AbortError 表达。
+- **宽容解析（新模块 `verdict.js`，纯函数）**：`parseVerdictText` 接受裸对象/围栏/前后说明文字/单键包裹（`{verdict:{...}}`）/单元素数组/**多余键**/大小写与别名（`approved`、`allow`、`Deny`、`risk`、`reason`…）；`riskLevel` 缺失降级 `-`、`rationale` 缺失降级空串，**`decision` 仍是硬要求**（没有明确裁决就拒，绝不猜）。`_readLlmVerdict` 还接受**多个 text block**（前导说明+JSON）、`finish=max-tokens`（对象已完整时）、`finish=tool-calls`（解析 tool-call 的 `arguments`）；`finish=error` 的 `failure` 原样进分类器，不再只留一句 "finished with error"。
+- **修复调用（不是整轮重投）**：有内容但形状坏时，只发**一次**小修复调用（`JUDGE_REPAIR_SYSTEM` + 原文+失败原因，`maxTokens:1000`），要求保留原 decision；**修复结果与原文显式 `decision` 不一致 → 仍拒**（防止坏 JSON 的 reject 被"修复"成 approve）。没有显式 decision 的乱码不修复、直接拒。**绝不能改成整轮重投**——那会把已表态的 reject 重新掷骰子。
+- **子代理路径**：`result.structured` 缺失时从 `result.output` 的 text block 走同一套宽容解析（以前只看 structured，模型写 JSON 不调工具就直接判死）；`structured` 本身也过 `verdictFromUnknown` 归一（多余键/大小写）。`diagnostic` 进入失败理由。
+- **审计**：失败理由写 `[attempt N] [CODE HTTP xxx] 消息` 与坏答案原文前 240 字符；成功的重试/修复行尾追加 `[attempt N]` / `[repaired]`。记录形状不变（不新增字段，typert strict schema 不动），**每次判定仍只写一条审计**。
+- **不变式**：重试/修复/宽容解析都**不改变 fail-closed**——最坏仍是 `unavailable`（自动审查则是 deny），绝不静默放行；`decision` 缺失/冲突仍拒；规则表、trust 短路、priorDenial 翻案、审批策略全不动。**没有新增设置项、没有 wire 变更**（旧 Host 上 `providerRetryPolicy` 缺席只是回落默认退避）。
+- **测试**：`scripts/check-verdict-resilience.mjs`（43 项，纯解析/分类/退避）+ `scripts/check-judge-retry.mjs`（51 项，mock ctx 驱动真实 `_reviewWithLlm`/`_reviewWithJev`：瞬态重试、AUTH 不重试、额外键、tool-call、多 text block、max-tokens、截断修复、修复矛盾、无 decision 不修复、取消、悬挂超时、Jev 503 重试/401 不重试）。两个脚本都已挂进 `npm run check`。`package.json#files` 必须包含 `verdict.js`，否则 npm 包缺文件、Host 启动 `ERR_MODULE_NOT_FOUND`。
 
 ## 开发 / 验证
 

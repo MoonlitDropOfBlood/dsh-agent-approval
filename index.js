@@ -69,6 +69,17 @@ import { homedir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { JudgeContextCache } from "./judge-context.js";
 import { AuditRecordStore } from "./audit-store.js";
+import {
+  DEFAULT_RETRYABLE_CODES,
+  ProviderFailure,
+  VerdictError,
+  classifyFinishFailure,
+  classifyThrownFailure,
+  isRetryableFailure,
+  parseVerdictText,
+  retryDelay,
+  verdictFromUnknown,
+} from "./verdict.js";
 
 // ---- constants --------------------------------------------------------------
 
@@ -84,6 +95,27 @@ const PRESET_NAME = "agent-approval";
 const DEFAULT_TIMEOUT_MS = 120000;
 const MIN_TIMEOUT_MS = 30000;
 const MAX_TIMEOUT_MS = 600000;
+/**
+ * v1.13.0 judge resilience. The total budget (`_timeoutMs`, default 120s) is
+ * now SHARED by bounded attempts instead of one all-or-nothing call:
+ * `dsh-llm-retry` executes the provider's retry policy on the AGENT's failed
+ * step, and a one-shot judge call never reaches that seam — so one transient
+ * 429/断网/stream error used to become a final fail-closed denial. These
+ * constants bound the judge-side loop: a per-attempt ceiling stops one hung
+ * connection from eating the whole budget, and the reserve guarantees the
+ * next attempt still has time to run.
+ */
+const JUDGE_ATTEMPT_TIMEOUT_MS = 45000;
+const JUDGE_MAX_ATTEMPTS = 3;
+const JUDGE_ATTEMPT_RESERVE_MS = 2000;
+/** The repair call is a small reformat, not a re-judge — keep it short. */
+const JUDGE_REPAIR_TIMEOUT_MS = 20000;
+const JUDGE_REPAIR_SYSTEM =
+  "You repair malformed structured verdicts. Preserve the decision already expressed in the input and output only one corrected JSON object.";
+/** One Jev HTTP attempt; the whole call still fits inside `_timeoutMs`. */
+const JEV_ATTEMPT_TIMEOUT_MS = 30000;
+/** Jev transport failures worth another POST (429/5xx/connection blips). */
+const JEV_RETRY_CODES = new Set(["RATE_LIMIT", "SERVER", "TIMEOUT", "TRANSPORT", "MALFORMED_RESPONSE"]);
 /**
  * v1.5.1, tightened in v1.5.2: audit records live in a SIDECAR FILE inside
  * the session's OWN persistence directory (`<sessionDir>/agent-approval.jsonl`,
@@ -667,6 +699,70 @@ function shortId(id) {
 /** Best-effort error text. */
 function errText(e) {
   return e && typeof e.message === "string" ? e.message : String(e);
+}
+
+/**
+ * Parse one `Retry-After` header (delta-seconds or HTTP-date) into
+ * milliseconds. Unknown/invalid values return `undefined` so the local
+ * backoff applies.
+ * @param {unknown} value
+ * @returns {number | undefined}
+ */
+function parseRetryAfter(value) {
+  if (typeof value !== "string" || value.trim() === "") return undefined;
+  const seconds = Number(value.trim());
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.min(seconds * 1000, MAX_TIMEOUT_MS);
+  const date = Date.parse(value);
+  if (Number.isFinite(date)) return Math.max(0, date - Date.now());
+  return undefined;
+}
+
+/**
+ * One `AbortError`-shaped error, so the callers keep mapping it to cancelled.
+ */
+function abortError() {
+  const error = new Error("request aborted");
+  error.name = "AbortError";
+  return error;
+}
+
+/** Human-readable one-line failure detail for the audit rationale. */
+function describeJudgeFailure(failure) {
+  const detail = failure !== null && typeof failure === "object" ? failure : {};
+  const parts = [];
+  if (typeof detail.code === "string" && detail.code !== "") parts.push(detail.code);
+  if (detail.status !== undefined) parts.push("HTTP " + String(detail.status));
+  if (detail.retryAfterMs !== undefined) parts.push("retry-after " + String(detail.retryAfterMs) + "ms");
+  const head = parts.length > 0 ? "[" + parts.join(" ") + "] " : "";
+  return head + (typeof detail.message === "string" && detail.message !== "" ? detail.message : "judge failure");
+}
+
+/**
+ * Sleep between judge attempts, resolving `false` when the request signal
+ * aborts first (cancellation must not wait out a backoff).
+ * @param {number} ms
+ * @param {AbortSignal | undefined} signal
+ * @returns {Promise<boolean>} true when the full delay elapsed
+ */
+function delayUnlessAborted(ms, signal) {
+  if (signal !== undefined && signal !== null && signal.aborted) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (signal !== undefined && signal !== null && typeof signal.removeEventListener === "function") {
+        signal.removeEventListener("abort", onAbort);
+      }
+      resolve(value);
+    };
+    const onAbort = () => finish(false);
+    const timer = setTimeout(() => finish(true), Math.max(0, ms));
+    if (signal !== undefined && signal !== null && typeof signal.addEventListener === "function") {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
 }
 
 // ---- service ----------------------------------------------------------------
@@ -2103,19 +2199,27 @@ export class AgentApprovalService extends TypertRemoteService {
 
     if (winner.kind === "result") {
       const result = winner.result;
-      const verdict = result.structured;
-      if (
-        result.stopReason === "completed" &&
-        verdict !== undefined &&
-        (verdict.decision === "approve" || verdict.decision === "reject")
-      ) {
+      let verdict = result.structured;
+      if (verdict === undefined || verdict === null) {
+        // v1.13.0: a child that writes the JSON in its final text instead of
+        // calling structured_output is still a usable verdict — parse it with
+        // the same tolerant extractor as the direct LLM path.
+        verdict = this._verdictFromOutputBlocks(result.output);
+      } else if (typeof verdict === "string") {
+        const parsed = parseVerdictText(verdict);
+        verdict = parsed.ok ? parsed.verdict : undefined;
+      } else {
+        const normalized = verdictFromUnknown(verdict);
+        verdict = normalized.ok ? normalized.verdict : undefined;
+      }
+      if (result.stopReason === "completed" && verdict !== undefined) {
         const approved = verdict.decision === "approve";
         this._record(session, {
           ...base,
           outcome: approved ? "allowed-once" : "rejected",
           riskLevel: String(verdict.riskLevel || "-"),
           model: route.label,
-          rationale: trunc(verdict.rationale, 600),
+          rationale: trunc(String(verdict.rationale || "(judge gave no rationale)"), 600),
         });
         // Trust one approved fingerprint for the rest of the session: the
         // next byte-identical call short-circuits before the model.
@@ -2129,13 +2233,14 @@ export class AgentApprovalService extends TypertRemoteService {
         }
         return approved ? "allowed-once" : "rejected";
       }
+      const diagnostic =
+        typeof result.diagnostic === "string" && result.diagnostic !== "" ? ", " + trunc(result.diagnostic, 200) : "";
       this._record(session, {
         ...base,
         outcome: "unavailable",
         riskLevel: "-",
         model: route.label,
-        rationale:
-          "approval agent returned no valid verdict (stopReason: " + String(result.stopReason) + ")",
+        rationale: "approval agent returned no valid verdict (stopReason: " + String(result.stopReason) + diagnostic + ")",
       });
       return "unavailable";
     }
@@ -2155,6 +2260,28 @@ export class AgentApprovalService extends TypertRemoteService {
     }
     this._record(session, { ...base, outcome: "unavailable", riskLevel: "-", model: route.label, rationale: "approval agent infrastructure fault: " + errText(winner.error) });
     return "unavailable";
+  }
+
+  /**
+   * Parse a judge child's final text blocks with the same tolerant extractor
+   * used for the direct stream (v1.13.0): a child that writes the JSON in its
+   * final message instead of calling `structured_output` is still usable.
+   */
+  _verdictFromOutputBlocks(blocks) {
+    if (!Array.isArray(blocks)) return undefined;
+    const texts = blocks
+      .filter(
+        (block) =>
+          block !== null &&
+          typeof block === "object" &&
+          block.type === "text" &&
+          typeof block.text === "string" &&
+          block.text.trim() !== "",
+      )
+      .map((block) => block.text);
+    if (texts.length === 0) return undefined;
+    const parsed = parseVerdictText(texts.join("\n"));
+    return parsed.ok ? parsed.verdict : undefined;
   }
 
   // ---- the direct LLM-stream judge (default since v1.8.0) --------------------
@@ -2185,14 +2312,235 @@ export class AgentApprovalService extends TypertRemoteService {
   }
 
   /**
+   * v1.13.0: the retry policy for one judge route, read from the provider
+   * that owns it (`llm.providerRetryPolicy`) so a judge call retries exactly
+   * what the agent loop would retry. This is the missing piece that made one
+   * transient network error a final denial: `dsh-llm-retry` hooks the AGENT's
+   * failed step (`agent/request-error`), and a one-shot judge stream never
+   * passes through it. The attempt cap stays tighter than the agent's (judging
+   * sits on the critical path of every tool call) and the loop as a whole
+   * still fits inside `_timeoutMs`.
+   */
+  _judgeRetryConfig(provider) {
+    const fallback = {
+      maxAttempts: JUDGE_MAX_ATTEMPTS,
+      retryableCodes: new Set(DEFAULT_RETRYABLE_CODES),
+      initialDelayMs: 500,
+      maxDelayMs: 10000,
+      jitterRatio: 0.1,
+    };
+    const llm = this.ctx.get("llm");
+    if (llm === undefined || typeof llm.providerRetryPolicy !== "function") return fallback;
+    try {
+      const policy = llm.providerRetryPolicy(provider);
+      if (policy === null || typeof policy !== "object") return fallback;
+      const maxRetries = Number(policy.maxRetries);
+      const retries = Number.isFinite(maxRetries) ? Math.max(0, maxRetries) : JUDGE_MAX_ATTEMPTS - 1;
+      const codes =
+        Array.isArray(policy.retryableCodes) && policy.retryableCodes.length > 0
+          ? policy.retryableCodes
+          : DEFAULT_RETRYABLE_CODES;
+      const backoff = policy.backoff !== null && typeof policy.backoff === "object" ? policy.backoff : {};
+      const initialDelayMs = Number(backoff.initialDelayMs);
+      const maxDelayMs = Number(backoff.maxDelayMs);
+      const jitterRatio = Number(backoff.jitterRatio);
+      return {
+        maxAttempts: Math.max(1, Math.min(JUDGE_MAX_ATTEMPTS, 1 + retries)),
+        retryableCodes: new Set(codes),
+        initialDelayMs: Number.isFinite(initialDelayMs) && initialDelayMs > 0 ? initialDelayMs : 500,
+        maxDelayMs: Number.isFinite(maxDelayMs) && maxDelayMs > 0 ? maxDelayMs : 10000,
+        jitterRatio: Number.isFinite(jitterRatio) ? jitterRatio : 0.1,
+      };
+    } catch (e) {
+      // An unregistered/ill-shaped route must not disable judging altogether.
+      return fallback;
+    }
+  }
+
+  /**
+   * One direct LLM judge attempt, bounded by its own timeout. Returns a
+   * structured outcome instead of throwing so the retry loop can classify it:
+   *   - verdict   : a validated { decision, riskLevel, rationale }
+   *   - malformed : content arrived, but no safe verdict could be extracted
+   *   - failure   : provider/transport failure (retryable per the policy)
+   *   - timeout   : this attempt exceeded its slice of the total budget
+   *   - aborted   : the REQUEST was cancelled (never retried)
+   */
+  async _streamVerdictOnce(request) {
+    const signal = request.signal;
+    if (signal !== undefined && signal !== null && signal.aborted) return { kind: "aborted" };
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        controller.abort();
+      } catch (e) {
+        /* abort never blocks the outcome */
+      }
+    }, Math.max(1000, request.timeoutMs));
+    const onAbort = () => {
+      try {
+        controller.abort();
+      } catch (e) {
+        /* already aborted */
+      }
+    };
+    if (signal !== undefined && signal !== null && typeof signal.addEventListener === "function") {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    try {
+      const verdict = await this._readLlmVerdict(
+        request.llm.stream({
+          provider: request.provider,
+          model: request.model,
+          system: request.system,
+          messages: [
+            { role: "user", content: [{ type: "text", text: request.prompt }] },
+          ],
+          temperature: 0,
+          signal: controller.signal,
+          ...(request.maxTokens === undefined ? {} : { maxTokens: request.maxTokens }),
+        }),
+      );
+      return { kind: "verdict", verdict: verdict };
+    } catch (error) {
+      if (signal !== undefined && signal !== null && signal.aborted) return { kind: "aborted" };
+      if (timedOut) return { kind: "timeout", error: error };
+      if (error !== null && typeof error === "object" && error.name === "VerdictError") {
+        return { kind: "malformed", error: error };
+      }
+      if (error !== null && typeof error === "object" && error.name === "ProviderFailure") {
+        return { kind: "failure", failure: classifyFinishFailure(error.failure) };
+      }
+      return { kind: "failure", failure: classifyThrownFailure(error) };
+    } finally {
+      clearTimeout(timer);
+      if (signal !== undefined && signal !== null && typeof signal.removeEventListener === "function") {
+        signal.removeEventListener("abort", onAbort);
+      }
+      try {
+        controller.abort();
+      } catch (e) {
+        /* idempotent */
+      }
+    }
+  }
+
+  /**
+   * The bounded judge loop (v1.13.0), shared by the escalation judge and the
+   * per-call review judge:
+   *
+   *   1. Provider/transport failures with a retryable code are retried up to
+   *      the provider policy's attempt cap (max 3), with the provider's own
+   *      backoff and `Retry-After`.
+   *   2. A MALFORMED answer is never re-rolled: it already states a decision,
+   *      and re-running the full judge could flip a stated reject into an
+   *      approve. It gets ONE small repair call that must preserve that
+   *      decision; if the repair disagrees, the call stays denied.
+   *   3. Cancellation is honored between attempts immediately.
+   *
+   * The total time never exceeds `budgetMs`.
+   */
+  async _judgeStreamCall(request) {
+    const signal = request.signal;
+    if (signal !== undefined && signal !== null && signal.aborted) return { kind: "aborted", attempts: 0 };
+    const cfg = this._judgeRetryConfig(request.provider);
+    const deadline = Date.now() + request.budgetMs;
+    let attempts = 0;
+    let lastFailure;
+    while (attempts < cfg.maxAttempts) {
+      const remaining = deadline - Date.now();
+      if (remaining < 1000) break;
+      const perAttempt = Math.max(1000, Math.min(JUDGE_ATTEMPT_TIMEOUT_MS, remaining - JUDGE_ATTEMPT_RESERVE_MS));
+      attempts += 1;
+      const outcome = await this._streamVerdictOnce({
+        llm: request.llm,
+        provider: request.provider,
+        model: request.model,
+        system: request.system,
+        prompt: request.prompt,
+        signal: signal,
+        timeoutMs: perAttempt,
+      });
+      if (outcome.kind === "verdict") return { kind: "verdict", verdict: outcome.verdict, attempts: attempts };
+      if (outcome.kind === "aborted") return { kind: "aborted", attempts: attempts };
+
+      if (outcome.kind === "malformed") {
+        const hint = outcome.error.result && outcome.error.result.decisionHint;
+        if (hint !== undefined && deadline - Date.now() > 1500) {
+          const repairBudget = Math.min(JUDGE_REPAIR_TIMEOUT_MS, deadline - Date.now());
+          const repaired = await this._streamVerdictOnce({
+            llm: request.llm,
+            provider: request.provider,
+            model: request.model,
+            system: JUDGE_REPAIR_SYSTEM,
+            prompt: this._repairVerdictPrompt(outcome.error.result),
+            signal: signal,
+            timeoutMs: repairBudget,
+            maxTokens: 2000,
+          });
+          if (repaired.kind === "verdict") {
+            if (repaired.verdict.decision !== hint) {
+              return {
+                kind: "malformed",
+                error: outcome.error,
+                attempts: attempts,
+                reason: "repair contradicted the decision already stated",
+              };
+            }
+            return { kind: "verdict", verdict: repaired.verdict, attempts: attempts, repaired: true };
+          }
+          if (repaired.kind === "aborted") return { kind: "aborted", attempts: attempts };
+        }
+        return { kind: "malformed", error: outcome.error, attempts: attempts };
+      }
+
+      const failure =
+        outcome.kind === "timeout"
+          ? { code: "TIMEOUT", message: "judge attempt timed out after " + String(perAttempt) + "ms" }
+          : outcome.failure;
+      lastFailure = failure;
+      if (!isRetryableFailure(failure, cfg.retryableCodes) || attempts >= cfg.maxAttempts) {
+        return { kind: "failure", failure: failure, attempts: attempts };
+      }
+      const wait = retryDelay(cfg, attempts, failure.retryAfterMs);
+      if (Date.now() + wait + 1000 >= deadline) {
+        return { kind: "failure", failure: failure, attempts: attempts, exhausted: true };
+      }
+      if (!(await delayUnlessAborted(wait, signal))) return { kind: "aborted", attempts: attempts };
+    }
+    return {
+      kind: "failure",
+      failure:
+        lastFailure || { code: "TIMEOUT", message: "judge time budget was exhausted before the first attempt" },
+      attempts: attempts,
+      exhausted: true,
+    };
+  }
+
+  /** The small repair prompt: reformat, never re-decide. */
+  _repairVerdictPrompt(result) {
+    return [
+      "Your previous answer was rejected: it is not a valid verdict (" + String(result.reason || "invalid shape") + ").",
+      'Rewrite it as exactly one JSON object of the shape {"decision":"approve"|"reject","riskLevel":"low"|"medium"|"high","rationale":"two or three sentences"} and nothing else.',
+      "Preserve the decision already stated in the previous answer; do not add keys, prose, or code fences.",
+      "",
+      "Previous answer:",
+      trunc(String(result.raw || ""), 4000),
+    ].join("\n");
+  }
+
+  /**
    * Judge one escalation through ONE direct Harness LLM stream call (the
    * default judge mode since v1.8.0). Input/output mirror the subagent path
-   * exactly — same persona, same `_judgePrompt`, same VERDICT_SCHEMA verdict
-   * contract — only the invocation differs: no subagent session is created
-   * (zero judge-side context pollution; `childSessionId` stays empty).
-   * Fail-closed contract:
-   *   - no concrete route / llm fault / non-'stop' finish / malformed verdict
-   *     / timeout → `unavailable`
+   * exactly — same persona, same `_judgePrompt`, same verdict contract — only
+   * the invocation differs: no subagent session is created (zero judge-side
+   * context pollution; `childSessionId` stays empty).
+   * v1.13.0: the single call is now a bounded retry loop (`_judgeStreamCall`)
+   * so a transient provider/transport failure no longer becomes a final
+   * denial. Fail-closed contract is unchanged:
+   *   - exhausted retries / malformed verdict / timeout → `unavailable`
    *   - request cancelled mid-flight → `cancelled`
    */
   async _judgeWithLlmStream(session, req, argsRaw, base, trustKey) {
@@ -2233,71 +2581,28 @@ export class AgentApprovalService extends TypertRemoteService {
     }
 
     const startedAt = Date.now();
-    const controller = new AbortController();
-    const signal = req.signal;
-    const onAbort = () => controller.abort();
-    if (signal && typeof signal.addEventListener === "function") {
-      signal.addEventListener("abort", onAbort, { once: true });
-    }
-
-    let winner;
-    try {
-      const options = {
-        provider: provider,
-        model: model,
-        system: approverPersona(OUTPUT_VIA_JSON),
-        messages: [
-          {
-            role: "user",
-            content: [{ type: "text", text: this._judgePrompt(session, req, argsRaw, PROMPT_TAIL_JSON) }],
-          },
-        ],
-        temperature: 0,
-        signal: controller.signal,
-      };
-      winner = await Promise.race([
-        this._readLlmVerdict(llm.stream(options))
-          .then((verdict) => ({ kind: "result", verdict: verdict }))
-          .catch((error) => ({
-            kind: "fault",
-            error: error,
-            aborted: !!(error && error.name === "AbortError"),
-          })),
-        (signal
-          ? new Promise((resolve) => {
-              if (signal.aborted) {
-                resolve(true);
-                return;
-              }
-              signal.addEventListener("abort", () => resolve(true), { once: true });
-            })
-          : Promise.resolve(false)
-        ).then((v) => ({ kind: "aborted", aborted: v })),
-        this.ctx.timeout(this._timeoutMs).then(() => ({ kind: "timeout" })),
-      ]);
-    } finally {
-      if (signal && typeof signal.removeEventListener === "function") {
-        signal.removeEventListener("abort", onAbort);
-      }
-      // Whether the race was lost to timeout/cancel or the call already
-      // settled, closing the stream is always safe.
-      try {
-        controller.abort();
-      } catch (e) {
-        /* controller abort never blocks the outcome */
-      }
-    }
+    const call = await this._judgeStreamCall({
+      llm: llm,
+      provider: provider,
+      model: model,
+      system: approverPersona(OUTPUT_VIA_JSON),
+      prompt: this._judgePrompt(session, req, argsRaw, PROMPT_TAIL_JSON),
+      signal: req.signal,
+      budgetMs: this._timeoutMs,
+    });
     base.durationMs = Date.now() - startedAt;
+    const attemptNote =
+      (call.attempts > 1 ? " [attempt " + String(call.attempts) + "]" : "") + (call.repaired ? " [repaired]" : "");
 
-    if (winner.kind === "result") {
-      const verdict = winner.verdict;
+    if (call.kind === "verdict") {
+      const verdict = call.verdict;
       const approved = verdict.decision === "approve";
       this._record(session, {
         ...base,
         outcome: approved ? "allowed-once" : "rejected",
         riskLevel: verdict.riskLevel,
         model: label,
-        rationale: trunc(verdict.rationale, 600),
+        rationale: trunc(String(verdict.rationale || "(judge gave no rationale)") + attemptNote, 600),
       });
       // Trust one approved fingerprint for the rest of the session: the next
       // byte-identical call short-circuits before any judge runs.
@@ -2311,7 +2616,7 @@ export class AgentApprovalService extends TypertRemoteService {
       }
       return approved ? "allowed-once" : "rejected";
     }
-    if (winner.kind === "aborted" || (winner.kind === "fault" && winner.aborted)) {
+    if (call.kind === "aborted") {
       this._record(session, {
         ...base,
         outcome: "cancelled",
@@ -2321,13 +2626,41 @@ export class AgentApprovalService extends TypertRemoteService {
       });
       return "cancelled";
     }
-    if (winner.kind === "timeout") {
+    if (call.kind === "malformed") {
+      const result = call.error.result || {};
       this._record(session, {
         ...base,
         outcome: "unavailable",
         riskLevel: "-",
         model: label,
-        rationale: "direct judge call timed out after " + String(this._timeoutMs) + "ms (fail closed)",
+        rationale: trunc(
+          "direct judge returned no valid verdict" +
+            attemptNote +
+            " (fail closed): " +
+            String(call.reason || result.reason || "malformed") +
+            "; raw: " +
+            trunc(String(result.raw || ""), 240),
+          600,
+        ),
+      });
+      return "unavailable";
+    }
+    const failure = call.failure || { code: "UNKNOWN", message: "unknown judge failure" };
+    if (failure.code === "TIMEOUT") {
+      this._record(session, {
+        ...base,
+        outcome: "unavailable",
+        riskLevel: "-",
+        model: label,
+        rationale: trunc(
+          "direct judge call timed out after " +
+            String(this._timeoutMs) +
+            "ms (fail closed)" +
+            attemptNote +
+            ": " +
+            describeJudgeFailure(failure),
+          600,
+        ),
       });
       return "unavailable";
     }
@@ -2336,7 +2669,7 @@ export class AgentApprovalService extends TypertRemoteService {
       outcome: "unavailable",
       riskLevel: "-",
       model: label,
-      rationale: "direct judge call failed (fail closed): " + errText(winner.error),
+      rationale: trunc("direct judge call failed" + attemptNote + " (fail closed): " + describeJudgeFailure(failure), 600),
     });
     return "unavailable";
   }
@@ -2345,27 +2678,31 @@ export class AgentApprovalService extends TypertRemoteService {
    * Aggregate one `ctx.llm.stream()` response into a validated verdict.
    * Chunk protocol (dsh-llm `StreamChunk`): `block-start` / `text-delta` /
    * `reasoning-delta` / `tool-call-delta` / `block-end` / `usage` / `finish`.
-   * Per the verdict contract the response must be zero or more reasoning
-   * blocks followed by exactly ONE text block holding the JSON verdict, with
-   * a terminal `stop` finish. `block-end` carries the authoritative assembled
-   * block, so it replaces any deltas already counted for that index (no
-   * double counting). Every abnormal shape throws — upstream maps it to
-   * `unavailable` (fail closed); an `aborted` finish throws AbortError so the
-   * race maps it to `cancelled`.
+   * `block-end` carries the authoritative assembled block, so it replaces any
+   * deltas already counted for that index (no double counting).
+   *
+   * v1.13.0 shape tolerance: the answer may arrive as one text block, several
+   * text blocks (preamble + JSON), or a tool-call arguments payload; the
+   * finish may be `stop`, `max-tokens` (a complete object still counts) or
+   * `tool-calls`. Shape deviations become `VerdictError` (repairable) while
+   * genuine provider failures become `ProviderFailure` (retryable) — the
+   * caller decides; nothing is ever silently granted.
    */
   async _readLlmVerdict(stream) {
-    const blocks = new Map(); // index -> { type, text }
+    const blocks = new Map(); // index -> { type, text, arguments }
     let finish;
     const entryOf = (index) => {
       let entry = blocks.get(index);
       if (entry === undefined) {
-        entry = { type: undefined, text: "" };
+        entry = { type: undefined, text: "", arguments: "" };
         blocks.set(index, entry);
       }
       return entry;
     };
     for await (const chunk of stream) {
-      if (finish !== undefined) throw new Error("direct judge emitted data after its terminal finish");
+      if (finish !== undefined) {
+        throw new ProviderFailure({ code: "INVALID_RESPONSE", message: "direct judge emitted data after its terminal finish" });
+      }
       if (!chunk || typeof chunk !== "object") continue; // merge-extensible protocol
       if (chunk.type === "block-start") {
         entryOf(chunk.index).type = String(chunk.blockType);
@@ -2377,83 +2714,62 @@ export class AgentApprovalService extends TypertRemoteService {
         const entry = entryOf(chunk.index);
         if (entry.type === undefined) entry.type = "reasoning";
       } else if (chunk.type === "tool-call-delta") {
-        entryOf(chunk.index).type = "tool-call";
+        const entry = entryOf(chunk.index);
+        entry.type = "tool-call";
+        entry.arguments += String(chunk.argumentsDelta === undefined ? "" : chunk.argumentsDelta);
       } else if (chunk.type === "block-end") {
         const block = chunk.block;
         blocks.set(chunk.index, {
           type: block && typeof block.type === "string" ? block.type : "text",
           text: block && typeof block.text === "string" ? block.text : "",
+          arguments: block && typeof block.arguments === "string" ? block.arguments : "",
         });
       } else if (chunk.type === "finish") {
         finish = chunk.reason;
       }
       // `usage` and unknown chunk types carry no verdict content — ignored.
     }
-    if (finish === undefined) throw new Error("direct judge stream ended without a terminal finish");
+    if (finish === undefined) {
+      // A stream that dies mid-flight is a transport truncation, not a verdict.
+      throw new ProviderFailure({ code: "TRANSPORT", message: "direct judge stream ended without a terminal finish" });
+    }
     if (finish.kind === "aborted") {
-      const e = new Error("direct judge stream aborted");
-      e.name = "AbortError";
-      throw e;
+      // A REQUEST cancellation wins over any partial content; a provider-side
+      // abort is a non-retryable failure.
+      throw new ProviderFailure({ code: "ABORTED", message: "direct judge stream aborted" });
     }
-    if (finish.kind !== "stop") throw new Error("direct judge finished with " + String(finish.kind));
-    const ordered = [];
-    for (const entry of blocks.values()) {
-      if (entry.type === undefined) continue;
-      if ((entry.type === "text" || entry.type === "reasoning") && entry.text.trim() === "") continue;
-      ordered.push(entry);
-    }
-    if (ordered.length === 0) throw new Error("direct judge emitted no content blocks");
-    const final = ordered[ordered.length - 1];
-    if (final.type !== "text") throw new Error("direct judge must end with exactly one text block");
-    for (let i = 0; i < ordered.length - 1; i++) {
-      if (ordered[i].type !== "reasoning") {
-        throw new Error("direct judge must emit zero or more reasoning blocks followed by exactly one text block");
-      }
-    }
-    return this._verdictFromJsonText(final.text);
-  }
 
-  /**
-   * Parse one verdict JSON text against the VERDICT_SCHEMA contract — the
-   * same check `result.structured` enforces on the subagent path (three
-   * required members, `additionalProperties: false`, enum fields). Anything
-   * else throws; upstream maps that to `unavailable`.
-   */
-  _verdictFromJsonText(text) {
-    let raw = String(text).trim();
-    const fence = raw.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
-    if (fence) raw = fence[1].trim();
-    let value;
-    try {
-      value = JSON.parse(raw);
-    } catch (e) {
-      const open = raw.indexOf("{");
-      const close = raw.lastIndexOf("}");
-      if (open < 0 || close <= open) throw new Error("direct judge verdict text is not JSON");
-      value = JSON.parse(raw.slice(open, close + 1));
+    // v1.13.0: the answer shape is tolerated (see verdict.js). `max-tokens`
+    // and `tool-calls` finishes are accepted when a complete verdict is
+    // present; multiple text blocks are joined; a tool-call arguments payload
+    // is a valid verdict channel. A `stop` finish with an extra key, casing
+    // variance or surrounding prose no longer kills the call.
+    const ordered = [...blocks.entries()].sort((a, b) => a[0] - b[0]).map(([, entry]) => entry);
+    const texts = ordered.filter((entry) => entry.type === "text" && entry.text.trim() !== "").map((entry) => entry.text);
+    const toolArguments = ordered
+      .filter((entry) => entry.type === "tool-call" && entry.arguments.trim() !== "")
+      .map((entry) => entry.arguments);
+    const candidates = [];
+    for (let i = toolArguments.length - 1; i >= 0; i -= 1) candidates.push(toolArguments[i]);
+    for (let i = texts.length - 1; i >= 0; i -= 1) candidates.push(texts[i]);
+    if (texts.length > 1) candidates.push(texts.join("\n"));
+    let lastResult;
+    for (const candidate of candidates) {
+      const parsed = parseVerdictText(candidate);
+      if (parsed.ok) return parsed.verdict;
+      lastResult = parsed;
     }
-    if (value === null || typeof value !== "object" || Array.isArray(value)) {
-      throw new Error("direct judge verdict must be one JSON object");
+    if (finish.kind === "error") {
+      throw new ProviderFailure(
+        finish.failure === undefined
+          ? { code: "UNKNOWN", message: "direct judge finished with an error" }
+          : finish.failure,
+      );
     }
-    const keys = Object.keys(value);
-    if (
-      keys.length !== 3 ||
-      value.decision === undefined ||
-      value.riskLevel === undefined ||
-      value.rationale === undefined
-    ) {
-      throw new Error("direct judge verdict must have exactly decision/riskLevel/rationale");
+    if (lastResult === undefined) {
+      throw new ProviderFailure({ code: "EMPTY_RESPONSE", message: "direct judge emitted no verdict content" });
     }
-    if (value.decision !== "approve" && value.decision !== "reject") {
-      throw new Error("direct judge verdict decision must be approve|reject");
-    }
-    if (value.riskLevel !== "low" && value.riskLevel !== "medium" && value.riskLevel !== "high") {
-      throw new Error("direct judge verdict riskLevel must be low|medium|high");
-    }
-    if (typeof value.rationale !== "string") {
-      throw new Error("direct judge verdict rationale must be a string");
-    }
-    return { decision: value.decision, riskLevel: value.riskLevel, rationale: value.rationale };
+    throw new VerdictError(lastResult);
   }
 
   // ---- the TypeSafe Jev direct backend (自动审查 only, since v1.10.0) ---------
@@ -2509,38 +2825,129 @@ export class AgentApprovalService extends TypertRemoteService {
   }
 
   /**
-   * The single POST to the System One endpoint; resolves the parsed body.
-   * `questions` defaults to the per-call review set (the only caller since
-   * v1.10.0). `state` leaves this machine by design — that is the review
-   * judge's whole point (see the workspace-confined code expansion in
-   * `_reviewEffectiveCode`).
+   * The bounded POST to the System One endpoint; resolves the parsed body
+   * (v1.13.0: retried on transient HTTP/transport failures, still inside the
+   * total budget). `questions` defaults to the per-call review set (the only
+   * caller since v1.10.0). `state` leaves this machine by design — that is
+   * the review judge's whole point (see the workspace-confined code expansion
+   * in `_reviewEffectiveCode`).
    */
-  async _jevRequest(cfg, state, abortSignal, questions) {
-    const response = await fetch(cfg.endpoint, {
-      method: "POST",
-      headers: {
-        "Authorization": "Bearer " + cfg.key,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        state: state,
-        model: cfg.model,
-        questions: questions === undefined ? JEV_REVIEW_QUESTIONS : questions,
-      }),
-      signal: abortSignal,
-    });
-    if (!response.ok) {
-      let detail = "";
-      try {
-        detail = trunc(String(await response.text()), 200);
-      } catch (e) {
-        /* body read is best-effort */
+  async _jevRequest(cfg, state, abortSignal, questions, deadline) {
+    // v1.13.0: a transient Jev/transport failure (429/5xx/connection blip) is
+    // retried inside the same total budget, honoring `Retry-After`. The
+    // failure still ends fail-closed once the attempts are exhausted.
+    const retry = {
+      maxAttempts: JUDGE_MAX_ATTEMPTS,
+      retryableCodes: JEV_RETRY_CODES,
+      initialDelayMs: 500,
+      maxDelayMs: 5000,
+      jitterRatio: 0.2,
+    };
+    const end = Number.isFinite(deadline) ? deadline : Date.now() + this._timeoutMs;
+    let attempts = 0;
+    let lastError;
+    while (attempts < retry.maxAttempts) {
+      if (abortSignal !== undefined && abortSignal !== null && abortSignal.aborted) throw abortError();
+      const remaining = end - Date.now();
+      if (remaining < 500) break;
+      attempts += 1;
+      const attemptCtrl = new AbortController();
+      let timedOut = false;
+      const onAbort = () => {
+        try {
+          attemptCtrl.abort();
+        } catch (e) {
+          /* already aborted */
+        }
+      };
+      if (abortSignal !== undefined && abortSignal !== null && typeof abortSignal.addEventListener === "function") {
+        abortSignal.addEventListener("abort", onAbort, { once: true });
       }
-      throw new Error("HTTP " + String(response.status) + (detail !== "" ? " " + detail : ""));
+      const attemptTimeout = Math.max(1000, Math.min(JEV_ATTEMPT_TIMEOUT_MS, remaining));
+      const timer = setTimeout(() => {
+        timedOut = true;
+        try {
+          attemptCtrl.abort();
+        } catch (e) {
+          /* abort never blocks the outcome */
+        }
+      }, attemptTimeout);
+      try {
+        const response = await fetch(cfg.endpoint, {
+          method: "POST",
+          headers: {
+            "Authorization": "Bearer " + cfg.key,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            state: state,
+            model: cfg.model,
+            questions: questions === undefined ? JEV_REVIEW_QUESTIONS : questions,
+          }),
+          signal: attemptCtrl.signal,
+        });
+        if (!response.ok) {
+          let detail = "";
+          try {
+            detail = trunc(String(await response.text()), 200);
+          } catch (e) {
+            /* body read is best-effort */
+          }
+          const error = new Error("HTTP " + String(response.status) + (detail !== "" ? " " + detail : ""));
+          error.status = response.status;
+          const retryAfterMs =
+            response.headers !== undefined && response.headers !== null && typeof response.headers.get === "function"
+              ? parseRetryAfter(response.headers.get("retry-after"))
+              : undefined;
+          if (retryAfterMs !== undefined) error.retryAfterMs = retryAfterMs;
+          throw error;
+        }
+        let body;
+        try {
+          body = await response.json();
+        } catch (e) {
+          const error = new Error("response body is not valid JSON");
+          error.code = "MALFORMED_RESPONSE";
+          throw error;
+        }
+        if (!body || typeof body !== "object") {
+          const error = new Error("response body is not an object");
+          error.code = "MALFORMED_RESPONSE";
+          throw error;
+        }
+        return body;
+      } catch (error) {
+        if (abortSignal !== undefined && abortSignal !== null && abortSignal.aborted) throw abortError();
+        const failure = timedOut
+          ? { code: "TIMEOUT", message: "Jev attempt timed out after " + String(attemptTimeout) + "ms" }
+          : classifyThrownFailure(error);
+        lastError = error;
+        const attemptsLeft = attempts < retry.maxAttempts;
+        const wait = retryDelay(retry, attempts, failure.retryAfterMs);
+        if (!isRetryableFailure(failure, retry.retryableCodes) || !attemptsLeft || Date.now() + wait + 500 >= end) {
+          // A per-attempt timeout must NOT surface as an AbortError: the
+          // outer caller maps that to `cancelled` (the user cancelled), which
+          // would be a lie. Report the timeout instead.
+          const terminal =
+            timedOut || (typeof failure.code === "string" && failure.code === "ABORTED")
+              ? Object.assign(new Error("Jev request timed out after " + String(attemptTimeout) + "ms"), {
+                  code: "TIMEOUT",
+                })
+              : error;
+          if (terminal !== null && typeof terminal === "object") terminal.attempts = attempts;
+          throw terminal;
+        }
+        if (!(await delayUnlessAborted(wait, abortSignal))) throw abortError();
+      } finally {
+        clearTimeout(timer);
+        if (abortSignal !== undefined && abortSignal !== null && typeof abortSignal.removeEventListener === "function") {
+          abortSignal.removeEventListener("abort", onAbort);
+        }
+      }
     }
-    const body = await response.json();
-    if (!body || typeof body !== "object") throw new Error("response body is not an object");
-    return body;
+    const terminal = lastError || new Error("Jev request time budget exhausted");
+    if (terminal !== null && typeof terminal === "object") terminal.attempts = attempts;
+    throw terminal;
   }
 
   /**
@@ -3063,23 +3470,15 @@ export class AgentApprovalService extends TypertRemoteService {
       const state = { ...this._reviewStateOf(session, exec, argsRaw), effectiveCode: codeInfo.text };
       if (priorDenial !== undefined) state.previouslyDenied = priorDenial.label;
       winner = await Promise.race([
-        this._jevRequest(cfg, state, controller.signal, JEV_REVIEW_QUESTIONS)
+        this._jevRequest(cfg, state, controller.signal, JEV_REVIEW_QUESTIONS, startedAt + this._timeoutMs)
           .then((body) => ({ kind: "result", body: body }))
           .catch((error) => ({
             kind: "fault",
             error: error,
+            // `_jevRequest` rethrows the REQUEST cancellation as AbortError;
+            // a per-attempt timeout is a TIMEOUT failure, never a cancel.
             aborted: !!(error && error.name === "AbortError"),
           })),
-        (signal
-          ? new Promise((resolve) => {
-              if (signal.aborted) {
-                resolve(true);
-                return;
-              }
-              signal.addEventListener("abort", () => resolve(true), { once: true });
-            })
-          : Promise.resolve(false)
-        ).then((v) => ({ kind: "aborted", aborted: v })),
         this.ctx.timeout(this._timeoutMs).then(() => ({ kind: "timeout" })),
       ]);
     } finally {
@@ -3176,14 +3575,17 @@ export class AgentApprovalService extends TypertRemoteService {
       });
       return this._reviewDeny(toolName, "review judge timed out (fail closed)");
     }
+    const failure = classifyThrownFailure(winner.error);
+    const attempts = Number(winner.error && winner.error.attempts);
+    const attemptNote = Number.isFinite(attempts) && attempts > 1 ? " [attempt " + String(attempts) + "]" : "";
     this._record(session, {
       ...base,
       outcome: "unavailable",
       riskLevel: "-",
       model: "jev(" + cfg.model + ")",
-      rationale: "review judge failed (fail closed): " + errText(winner.error),
+      rationale: trunc("review judge failed" + attemptNote + " (fail closed): " + describeJudgeFailure(failure), 600),
     });
-    return this._reviewDeny(toolName, "review judge failed (fail closed): " + errText(winner.error));
+    return this._reviewDeny(toolName, "review judge failed (fail closed): " + describeJudgeFailure(failure));
   }
 
   /**
@@ -3299,70 +3701,30 @@ export class AgentApprovalService extends TypertRemoteService {
     }
 
     const startedAt = Date.now();
-    const controller = new AbortController();
     const signal = exec.signal;
-    const onAbort = () => controller.abort();
-    if (signal && typeof signal.addEventListener === "function") {
-      signal.addEventListener("abort", onAbort, { once: true });
-    }
-
-    let winner;
     let codeInfo = { text: "(not evaluated)", note: "" };
     try {
-      try {
-        codeInfo = await this._reviewEffectiveCode(session, argsRaw);
-      } catch (e) {
-        codeInfo = { text: "(expansion fault: " + errText(e) + ")", note: "code expansion fault" };
-      }
-      const state = { ...this._reviewStateOf(session, exec, argsRaw), effectiveCode: codeInfo.text };
-      if (priorDenial !== undefined) state.previouslyDenied = priorDenial.label;
-      const options = {
-        provider: provider,
-        model: model,
-        system: reviewerPersona(OUTPUT_VIA_JSON),
-        messages: [
-          {
-            role: "user",
-            content: [{ type: "text", text: this._reviewPrompt(session, exec, argsRaw, state) }],
-          },
-        ],
-        temperature: 0,
-        signal: controller.signal,
-      };
-      winner = await Promise.race([
-        this._readLlmVerdict(llm.stream(options))
-          .then((verdict) => ({ kind: "result", verdict: verdict }))
-          .catch((error) => ({
-            kind: "fault",
-            error: error,
-            aborted: !!(error && error.name === "AbortError"),
-          })),
-        (signal
-          ? new Promise((resolve) => {
-              if (signal.aborted) {
-                resolve(true);
-                return;
-              }
-              signal.addEventListener("abort", () => resolve(true), { once: true });
-            })
-          : Promise.resolve(false)
-        ).then((v) => ({ kind: "aborted", aborted: v })),
-        this.ctx.timeout(this._timeoutMs).then(() => ({ kind: "timeout" })),
-      ]);
-    } finally {
-      if (signal && typeof signal.removeEventListener === "function") {
-        signal.removeEventListener("abort", onAbort);
-      }
-      try {
-        controller.abort();
-      } catch (e) {
-        /* controller abort never blocks the outcome */
-      }
+      codeInfo = await this._reviewEffectiveCode(session, argsRaw);
+    } catch (e) {
+      codeInfo = { text: "(expansion fault: " + errText(e) + ")", note: "code expansion fault" };
     }
+    const state = { ...this._reviewStateOf(session, exec, argsRaw), effectiveCode: codeInfo.text };
+    if (priorDenial !== undefined) state.previouslyDenied = priorDenial.label;
+    const call = await this._judgeStreamCall({
+      llm: llm,
+      provider: provider,
+      model: model,
+      system: reviewerPersona(OUTPUT_VIA_JSON),
+      prompt: this._reviewPrompt(session, exec, argsRaw, state),
+      signal: signal,
+      budgetMs: this._timeoutMs,
+    });
     base.durationMs = Date.now() - startedAt;
+    const attemptNote =
+      (call.attempts > 1 ? " [attempt " + String(call.attempts) + "]" : "") + (call.repaired ? " [repaired]" : "");
 
-    if (winner.kind === "result") {
-      const verdict = winner.verdict;
+    if (call.kind === "verdict") {
+      const verdict = call.verdict;
       const approved = verdict.decision === "approve";
       const overturnNote = priorDenial !== undefined && approved ? " [overturned prior denial]" : "";
       this._record(session, {
@@ -3370,7 +3732,13 @@ export class AgentApprovalService extends TypertRemoteService {
         outcome: approved ? "allowed-once" : "rejected",
         riskLevel: verdict.riskLevel,
         model: label,
-        rationale: trunc(verdict.rationale + overturnNote + (codeInfo.note !== "" ? " [" + codeInfo.note + "]" : ""), 600),
+        rationale: trunc(
+          String(verdict.rationale || "(judge gave no rationale)") +
+            overturnNote +
+            attemptNote +
+            (codeInfo.note !== "" ? " [" + codeInfo.note + "]" : ""),
+          600,
+        ),
       });
       if (approved && trustKey !== undefined) {
         if (priorDenial !== undefined) {
@@ -3395,7 +3763,7 @@ export class AgentApprovalService extends TypertRemoteService {
       }
       return this._reviewDeny(toolName, verdict.rationale);
     }
-    if (winner.kind === "aborted" || (winner.kind === "fault" && winner.aborted)) {
+    if (call.kind === "aborted") {
       this._record(session, {
         ...base,
         outcome: "cancelled",
@@ -3405,13 +3773,37 @@ export class AgentApprovalService extends TypertRemoteService {
       });
       return { kind: "cancel" };
     }
-    if (winner.kind === "timeout") {
+    if (call.kind === "malformed") {
+      const result = call.error.result || {};
       this._record(session, {
         ...base,
         outcome: "unavailable",
         riskLevel: "-",
         model: label,
-        rationale: "review judge timed out after " + String(this._timeoutMs) + "ms (fail closed)",
+        rationale: trunc(
+          "review judge returned no valid verdict" +
+            attemptNote +
+            " (fail closed): " +
+            String(call.reason || result.reason || "malformed") +
+            "; raw: " +
+            trunc(String(result.raw || ""), 240),
+          600,
+        ),
+      });
+      return this._reviewDeny(toolName, "review judge returned no valid verdict (fail closed)");
+    }
+    const failure = call.failure || { code: "UNKNOWN", message: "unknown judge failure" };
+    const detail = describeJudgeFailure(failure);
+    if (failure.code === "TIMEOUT") {
+      this._record(session, {
+        ...base,
+        outcome: "unavailable",
+        riskLevel: "-",
+        model: label,
+        rationale: trunc(
+          "review judge timed out after " + String(this._timeoutMs) + "ms (fail closed)" + attemptNote + ": " + detail,
+          600,
+        ),
       });
       return this._reviewDeny(toolName, "review judge timed out (fail closed)");
     }
@@ -3420,9 +3812,9 @@ export class AgentApprovalService extends TypertRemoteService {
       outcome: "unavailable",
       riskLevel: "-",
       model: label,
-      rationale: "review judge failed (fail closed): " + errText(winner.error),
+      rationale: trunc("review judge failed" + attemptNote + " (fail closed): " + detail, 600),
     });
-    return this._reviewDeny(toolName, "review judge failed (fail closed): " + errText(winner.error));
+    return this._reviewDeny(toolName, "review judge failed (fail closed): " + detail);
   }
 
   // ---- Remote API ------------------------------------------------------------
