@@ -111,7 +111,7 @@ dsh plugin --profile web add /path/to/dsh-agent-approval   # 安装/重装到本
 npm run patch:glyph     # 可选：权限菜单图标
 ```
 
-**兼容性**：支持 DSH 0.1.5-rc.3 ~ 0.1.7-rc.1。v1.7.0 起 Typert manifest / Client Remote 描述符的每个 codec 同时携带 `schema`（≤0.1.5 的 zod 契约）与 `create()` 工厂（0.1.7 的新契约），任一宿主代际都能注册；旧版本（≤1.6.0）在 0.1.7 上会被 typert-loader 以 "has no create() factory" 拒绝，Remote 全部失效。
+**兼容性**：支持 DSH 0.1.5-rc.3 ~ 0.3.0-rc.1（v1.13.1 起适配 0.3：judge 子代理改用 `startActivation`，0.3 移除 per-child `toolFilter` 后以预留 childId + tools guard 保留“零工具”约束，审计日志定位改用 `stat().location.path`）。v1.7.0 起 Typert manifest / Client Remote 描述符的每个 codec 同时携带 `schema`（≤0.1.5 的 zod 契约）与 `create()` 工厂（0.1.7 的新契约），任一宿主代际都能注册；旧版本（≤1.6.0）在 0.1.7 上会被 typert-loader 以 "has no create() factory" 拒绝，Remote 全部失效。
 
 详见 [AGENTS.md](AGENTS.md)——记录了 DSH 正式插件（Host/Client/Typert 三件套）的完整机制、审批瀑布 prepend 抢占与结构化子代理裁决的踩坑。
 

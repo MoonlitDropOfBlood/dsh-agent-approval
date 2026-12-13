@@ -64,6 +64,7 @@
 
 import { Remote, TypertRemoteService } from "@deepseek-ai/dsh-typert-protocol";
 import { Service } from "@deepseek-ai/cordis";
+import { randomUUID } from "node:crypto";
 import { appendFile, mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
@@ -874,6 +875,14 @@ export class AgentApprovalService extends TypertRemoteService {
      * review mode later still covers its children.
      */
     this._reviewInherited = new Set();
+    /**
+     * v1.13.1 (DSH 0.3): session ids of live approval-judge children. 0.3
+     * removed the per-activation `toolFilter` option, so a reserved judge
+     * child id is denied every tool call through a scoped tools guard while
+     * the judge runs; membership here lets the pre-execute listener fail
+     * closed even if the guard registration itself failed.
+     */
+    this._judgeChildren = new Set();
     /**
      * Sessions that explicitly selected a preset other than 自动审查. Their
      * own choice suppresses an inherited review; selecting 自动审查 clears
@@ -1795,8 +1804,16 @@ export class AgentApprovalService extends TypertRemoteService {
         if (typeof persistence.locate === "function") {
           const loc = persistence.locate(session.header);
           if (loc && typeof loc.path === "string") path = loc.path;
-        } else if (typeof persistence.resolveCurrentLog === "function") {
+        }
+        if (path === undefined && typeof persistence.resolveCurrentLog === "function") {
           path = await persistence.resolveCurrentLog(session.id);
+        }
+        // DSH >= 0.3 exposes the artifact location through the stat snapshot;
+        // neither `locate` nor `resolveCurrentLog` exists on that service.
+        if (path === undefined && typeof persistence.stat === "function") {
+          const snapshot = await persistence.stat(session.id);
+          const located = snapshot && snapshot.location && snapshot.location.path;
+          if (typeof located === "string" && located !== "") path = located;
         }
         if (typeof path === "string" && path !== "") {
           return join(dirname(path), RECORDS_SIDECAR);
@@ -2154,25 +2171,74 @@ export class AgentApprovalService extends TypertRemoteService {
 
     const route = this._judgeRoute();
 
+    // DSH 0.3 replaced `subagents.start()` with `startActivation()`, and the
+    // per-child `toolFilter` / `persona` start options are gone. The judge
+    // child must still be tool-less (it only answers with a verdict), so this
+    // reserves the child id up front and denies every tool call from that
+    // session through a tools guard; the approver persona moves into the
+    // prompt because a 0.3 child's system prompt is composed by its preset.
+    const judgePrompt = APPROVER_PERSONA + "\n\n" + this._judgePrompt(session, req, argsRaw);
     let run;
+    let releaseJudgeGuard;
+    const judgeChildId = "session-" + randomUUID();
+    const activationHost = typeof this.ctx.subagents.startActivation === "function";
     try {
-      run = await this.ctx.subagents.start("spawn", {
-        label: "approval-judge",
-        prompt: [{ type: "text", text: this._judgePrompt(session, req, argsRaw) }],
-        parent: agent,
-        signal: req.signal,
-        ...(route.provider !== ""
-          ? { agentOptions: { provider: route.provider, model: route.model } }
-          : {}),
-        outputSchema: VERDICT_SCHEMA,
-        toolFilter: { allow: [] },
-        persona: APPROVER_PERSONA,
-      });
+      if (activationHost) {
+        this._judgeChildren.add(judgeChildId);
+        try {
+          const tools = this.ctx.get("tools");
+          releaseJudgeGuard = typeof tools?.guard === "function" ? tools.guard((exec) => {
+            const current = exec && exec.agent && exec.agent.session;
+            const id = current === undefined || current === null ? undefined : String(current.id);
+            return id === judgeChildId
+              ? { reason: "approval-judge children may not call tools; answer with the verdict only" }
+              : undefined;
+          }) : undefined;
+        } catch (e) {
+          releaseJudgeGuard = undefined;
+        }
+        const activation = await this.ctx.subagents.startActivation({
+          provider: "spawn",
+          label: "approval-judge",
+          childId: judgeChildId,
+          prompt: [{ type: "text", text: judgePrompt }],
+          parent: agent,
+          signal: req.signal,
+          delivery: "caller",
+          ...(route.provider !== ""
+            ? { agentOptions: { provider: route.provider, model: route.model } }
+            : {}),
+          outputSchema: VERDICT_SCHEMA,
+        });
+        run = { childId: activation.childId, result: activation.result, dispose: () => activation.dispose() };
+      } else {
+        const legacy = await this.ctx.subagents.start("spawn", {
+          label: "approval-judge",
+          prompt: [{ type: "text", text: judgePrompt }],
+          parent: agent,
+          signal: req.signal,
+          ...(route.provider !== ""
+            ? { agentOptions: { provider: route.provider, model: route.model } }
+            : {}),
+          outputSchema: VERDICT_SCHEMA,
+          toolFilter: { allow: [] },
+          persona: APPROVER_PERSONA,
+        });
+        run = { childId: legacy.id, result: legacy.result, dispose: () => legacy.dispose() };
+      }
     } catch (error) {
+      this._judgeChildren.delete(judgeChildId);
+      if (releaseJudgeGuard !== undefined) {
+        try {
+          releaseJudgeGuard();
+        } catch {
+          /* the guard is fiber-owned and releases on unload anyway */
+        }
+      }
       this._record(session, { ...base, outcome: "unavailable", riskLevel: "-", model: route.label, rationale: "approval agent failed to start: " + errText(error) });
       return "unavailable";
     }
-    base.childSessionId = shortId(run.id);
+    base.childSessionId = shortId(run.childId);
 
     let winner;
     try {
@@ -2194,6 +2260,14 @@ export class AgentApprovalService extends TypertRemoteService {
       ]);
     } finally {
       run.dispose().catch(() => {});
+      this._judgeChildren.delete(judgeChildId);
+      if (releaseJudgeGuard !== undefined) {
+        try {
+          releaseJudgeGuard();
+        } catch {
+          /* guard already released with its fiber */
+        }
+      }
     }
     base.durationMs = Date.now() - t0;
 
@@ -3125,6 +3199,11 @@ export class AgentApprovalService extends TypertRemoteService {
       const agent = exec && exec.agent;
       const s = agent && agent.session;
       if (s === undefined || s === null) return await next();
+      // DSH 0.3 has no per-activation tool filter: deny every call from a
+      // live approval-judge child before any scope or review logic runs.
+      if (this._judgeChildren.has(String(s.id))) {
+        return this._reviewDeny(String(exec.name), "approval-judge children may not call tools; answer with the verdict only");
+      }
       if (exec.parent === undefined && String(exec.name) === RUN_CODE_TOOL) return await next();
       // Scope narrowing first (cheap): only write / execute / transmit tools
       // are judged. A delegated child of a reviewed session has no preset of
