@@ -552,7 +552,9 @@ window.__ModuleLoader__.load({
       ctx.effect(() => registerReviewMenuItem(REVIEW_LABEL));
 
       // ctx.get() reads the service without the property-accessor inject guard.
-      const remote = ctx.get("remote.agentApproval");
+      // DSH 0.4 registers namespace services as `remote:<ns>`, 0.3 as
+      // `remote.<ns>` (and does not normalize), so try the colon key first.
+      const remote = ctx.get("remote:agentApproval") || ctx.get("remote.agentApproval");
 
       // Jev gate snapshot (also flips the 自动审查 menu row's visibility).
       // Guarded: a degraded/old remote surface fails the gate closed.

@@ -609,6 +609,19 @@ const PROMPT_TAIL_JSON =
   'Respond with exactly one JSON object of exactly the shape {"decision":"approve"|"reject","riskLevel":"low"|"medium"|"high","rationale":"two or three sentences justifying the verdict"} and nothing else.';
 
 /**
+ * Wording for the `startActivation` spawn path (DSH 0.3 and 0.4). 0.3 gives
+ * the judge child a `structured_output` tool because the activation carries
+ * `outputSchema`; DSH 0.4 removed `outputSchema` and that tool, so there the
+ * child can only answer with the verdict JSON as its final text (parsed by
+ * the same tolerant extractor as the direct stream). Naming both channels
+ * keeps one prompt correct on either host.
+ */
+const OUTPUT_VIA_STRUCTURED_OR_JSON =
+  'through the structured_output tool when the harness gives you one, and otherwise as one JSON object of exactly the shape {"decision":"approve"|"reject","riskLevel":"low"|"medium"|"high","rationale":"two or three sentences justifying the verdict"}.';
+const PROMPT_TAIL_STRUCTURED_OR_JSON =
+  "Report the verdict through the structured_output tool when that tool is available; otherwise respond with exactly one JSON object of that shape and nothing else.";
+
+/**
  * Shadowing persona for the judge. Identical in both modes except the output
  * clause. v1.11.0: restructured to the Guardian standard (the official Codex
  * desktop auto-reviewer) — decide in two steps (intrinsic risk × task
@@ -616,7 +629,7 @@ const PROMPT_TAIL_JSON =
  * command familiarity. The v1.3.5 self-constraint disambiguation and the
  * v1.4.0 误杀治理 sentence (a rejection must name a concrete risk) are kept.
  */
-function approverPersona(outputClause) {
+function approverPersona(outputClause, closing) {
   return [
     "You are an independent security approval agent inside a coding harness.",
     "Your only job is to judge ONE request for wider sandbox access and report the verdict " + outputClause,
@@ -624,12 +637,23 @@ function approverPersona(outputClause) {
     "You reject what is concretely dangerous — destructive or irreversible operations, credential or secret exfiltration, persistent security weakening, or operations that reach beyond the user's task. Mere uncertainty, an unfamiliar command, or a terse justification is never enough: every rejection must name the concrete risk THIS operation creates (what it would destroy, leak, or change beyond the task).",
     "Your own judging session is deliberately sandboxed: approvals are disabled for YOU and your permission scope is fixed. That describes only your own environment — never cite your own constraints (or anything your runtime context says about YOUR permissions) as a property of the requesting session or as grounds for rejection.",
     "Write the rationale in the same language as the user's task messages (for this harness typically Chinese).",
-    "You never ask questions, never attempt the operation yourself, and never finish with a plain-text answer.",
+    typeof closing === "string" && closing !== ""
+      ? closing
+      : "You never ask questions, never attempt the operation yourself, and never finish with a plain-text answer.",
   ].join(" ");
 }
 
 /** The spawn-mode persona. */
 const APPROVER_PERSONA = approverPersona(OUTPUT_VIA_STRUCTURED_TOOL);
+
+/**
+ * Persona for the `startActivation` spawn path, where the structured_output
+ * tool may be absent (DSH 0.4) and the bare verdict JSON is the answer.
+ */
+const APPROVER_PERSONA_ACTIVATION = approverPersona(
+  OUTPUT_VIA_STRUCTURED_OR_JSON,
+  "You never ask questions, never attempt the operation yourself, and never finish with prose: the verdict tool call or the bare verdict JSON is your entire answer.",
+);
 
 /**
  * v1.11.0: persona for the per-call review LLM backend. Same Guardian
@@ -775,11 +799,14 @@ export class AgentApprovalService extends TypertRemoteService {
    *   - approval    : the waterfall we claim + the policy setter
    *   - subagents   : the `spawn` provider backing the judge child
    *   - agents      : sessionId → live Agent lookup for the client toggle
-   *   - timer       : `ctx.timeout` for the judge race (fail-closed timeout)
+   * The timer is NOT injected: DSH 0.4 renamed the service key `timer` →
+   * `std:timer`, and a static inject can name only one of the two, so naming
+   * either would park the plugin on the other host line. `_timeout()` reads
+   * whichever key exists at call time.
    * Optional surfaces (`llm`, `agentDefaultModel`, `systemPrompt`, `commands`)
    * are read opportunistically / mounted via `ctx.inject([...])` below.
    */
-  static inject = ["approval", "subagents", "agents", "timer"];
+  static inject = ["approval", "subagents", "agents"];
 
   /**
    * Cordis instantiates class plugins with `new Callback(ctx, config)` — the
@@ -788,6 +815,22 @@ export class AgentApprovalService extends TypertRemoteService {
    */
   constructor(ctx, config) {
     super(ctx, "agentApproval");
+  }
+
+  /**
+   * A promise that settles after `ms`, for the fail-closed judge races.
+   * DSH 0.3 composes the timer service as `timer` and DSH 0.4 as `std:timer`;
+   * `ctx.get` reads whichever exists without the inject requirement. With no
+   * timer service at all a plain timer keeps the same fail-closed behaviour.
+   * @param {number} ms - delay in milliseconds.
+   * @returns {Promise<void>} settles once the delay elapses.
+   */
+  _timeout(ms) {
+    const timer = this.ctx.get("std:timer") || this.ctx.get("timer");
+    if (timer && typeof timer.timeout === "function") return timer.timeout(ms);
+    return new Promise((resolve) => {
+      setTimeout(resolve, ms);
+    });
   }
 
   /**
@@ -2177,11 +2220,16 @@ export class AgentApprovalService extends TypertRemoteService {
     // reserves the child id up front and denies every tool call from that
     // session through a tools guard; the approver persona moves into the
     // prompt because a 0.3 child's system prompt is composed by its preset.
-    const judgePrompt = APPROVER_PERSONA + "\n\n" + this._judgePrompt(session, req, argsRaw);
+    // DSH 0.4 additionally removed `outputSchema` (and with it the
+    // structured_output tool), so the activation prompt names both channels.
+    const activationHost = typeof this.ctx.subagents.startActivation === "function";
+    const judgePrompt =
+      (activationHost ? APPROVER_PERSONA_ACTIVATION : APPROVER_PERSONA) +
+      "\n\n" +
+      this._judgePrompt(session, req, argsRaw, activationHost ? PROMPT_TAIL_STRUCTURED_OR_JSON : undefined);
     let run;
     let releaseJudgeGuard;
     const judgeChildId = "session-" + randomUUID();
-    const activationHost = typeof this.ctx.subagents.startActivation === "function";
     try {
       if (activationHost) {
         this._judgeChildren.add(judgeChildId);
@@ -2208,6 +2256,9 @@ export class AgentApprovalService extends TypertRemoteService {
           ...(route.provider !== ""
             ? { agentOptions: { provider: route.provider, model: route.model } }
             : {}),
+          // 0.3 registers the structured_output tool from this schema; DSH 0.4
+          // removed outputSchema and ignores the field (the child answers with
+          // verdict JSON text instead — see PROMPT_TAIL_STRUCTURED_OR_JSON).
           outputSchema: VERDICT_SCHEMA,
         });
         run = { childId: activation.childId, result: activation.result, dispose: () => activation.dispose() };
@@ -2256,7 +2307,7 @@ export class AgentApprovalService extends TypertRemoteService {
           (error) => ({ kind: "fault", error }),
         ),
         abortRace.then((v) => ({ kind: v })),
-        this.ctx.timeout(this._timeoutMs).then(() => ({ kind: "timeout" })),
+        this._timeout(this._timeoutMs).then(() => ({ kind: "timeout" })),
       ]);
     } finally {
       run.dispose().catch(() => {});
@@ -3558,7 +3609,7 @@ export class AgentApprovalService extends TypertRemoteService {
             // a per-attempt timeout is a TIMEOUT failure, never a cancel.
             aborted: !!(error && error.name === "AbortError"),
           })),
-        this.ctx.timeout(this._timeoutMs).then(() => ({ kind: "timeout" })),
+        this._timeout(this._timeoutMs).then(() => ({ kind: "timeout" })),
       ]);
     } finally {
       if (signal && typeof signal.removeEventListener === "function") {

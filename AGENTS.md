@@ -61,7 +61,7 @@ dsh-agent-approval/
 
 ```js
 export class AgentApprovalService extends TypertRemoteService {
-  static inject = ["approval", "subagents", "agents", "timer"];
+  static inject = ["approval", "subagents", "agents"];
   constructor(ctx, config) { super(ctx, "agentApproval"); }  // 必须传精确服务键
   [Service.init]() {
     markRemoteMethod(this, "getState", "getState");
@@ -72,7 +72,8 @@ export class AgentApprovalService extends TypertRemoteService {
 
 - **不要导出插件对象 `{apply}`**；导出 Service 类（loader 用 `new Callback(ctx, config)` 实例化，第二个参数是插件 config 不是服务键——这是 dsh-archive-manager 踩过的构造坑）。
 - `Remote` 装饰器**不能直接写**（Node ESM 不支持 Stage 3 装饰器），用 `markRemoteMethod()` 手动驱动（同 token-stats / archive-manager）。
-- `inject` 里是**硬依赖**（缺任何一个插件进入 waiting）：`approval`（审批瀑布 + setPolicy）、`subagents`（spawn provider）、`agents`（sessionId→Agent 查找）、`timer`（`ctx.timeout` 竞速）。可选面（`llm`/`agentDefaultModel`/`systemPrompt`/`commands`）用 `this.ctx.get()` / `this.ctx.inject([...], scope => ...)` 挂载，缺席时优雅降级。
+- `inject` 里是**硬依赖**（缺任何一个插件进入 waiting）：`approval`（审批瀑布 + setPolicy）、`subagents`（spawn provider）、`agents`（sessionId→Agent 查找）。**timer 不再注入**：DSH 0.4 把服务键从 `timer` 改成 `std:timer`，静态 inject 只能写一个名字，写哪个都会在另一条宿主线上把插件卡在 waiting。裁决竞速改用 `this._timeout(ms)`——运行时 `this.ctx.get("std:timer") || this.ctx.get("timer")` 取到哪个用哪个，都没有就退回裸 `setTimeout`（`ctx.timeout` 是 mixin 出来的属性访问器，去掉 inject 后不可用）。可选面（`llm`/`agentDefaultModel`/`systemPrompt`/`commands`）用 `this.ctx.get()` / `this.ctx.inject([...], scope => ...)` 挂载，缺席时优雅降级。
+- **DSH 0.4 适配（v1.13.2）**：① 版本门改**单一区间** `>=0.1.5-rc.3 <0.5`（顶层 `engines.dsh`、`dsh.engines.dsh`、`@deepseek-ai/dsh` peer 同串；`@deepseek-ai/dsh-typert-protocol` peer `>=0.1.0-rc.7 <0.5`），取代 §10 里 v1.8.1 的多段 `^… || ^…` 写法——`<0.4` 会连 0.4.0-alpha/rc 一起拒，`<0.5` 归一为 `<0.5.0-0`，放行 0.4.0-alpha/rc/0.4.0/0.4.9、拒 0.5.0-alpha.1/0.5.0；② timer 见上一条；③ 子代理裁决：`startActivation` 路径的 persona 与提示词尾改成「有 `structured_output` 工具就用它，没有就只回一个 JSON 对象」（0.4 删了 `outputSchema` 与该工具，多传的字段被静默忽略——保留它是为了 0.3 仍能注册结构化输出工具），结果读取仍走 `structured → _verdictFromOutputBlocks → parseVerdictText → verdictFromUnknown` 兜底链并要求 `stopReason === "completed"`；legacy `subagents.start` 路径（带 `persona:`）与 LLM/Jev 直连路径不变；④ `client.js` 取 remote 服务改 `ctx.get("remote:agentApproval") || ctx.get("remote.agentApproval")`（0.4 键名 `remote:<ns>`，0.3 原样点号）。
 
 ### 3. 核心：prepend 抢占 `approval/request` 瀑布（本插件最重要的机制）
 
